@@ -176,3 +176,160 @@ extern "C" int rf_simulate(const Layout* layout, const Buffers* buffers, int byt
     return bytes == 4 ? simulate<float>(*layout, *buffers, stream)
                       : simulate<double>(*layout, *buffers, stream);
 }
+
+#ifndef __CUDACC__
+#include <vector>
+
+// The adjoint impulse at lag t maps a perturbation just after an E update
+// to the voltage t steps later. Transpose the two curls in reverse order.
+// PML convolutions have the same b,c recurrence when traversed backwards.
+template<typename T, bool electric, int axis>
+inline void transpose_axis(const Layout& g, T* dest, const T* u, T* history,
+                           const T* profiles, int cell, int x, int y, int z,
+                           int coord, int extent, int offset, int volume, int width) {
+    if (electric ? coord == 0 : coord == extent-1) return;
+    constexpr int k1 = (axis+1)%3, k2 = (axis+2)%3;
+    T first = u[k2], second = -u[k1];
+    const int base = ((electric ? 0 : 3) + axis)*2*width + coord;
+    const T c = profiles[base+width];
+    if (c != T(0)) {
+        const int d = coord < g.pml ? coord : coord - extent + 2*g.pml;
+        int pos;
+        if constexpr (axis == 0) pos = (d*g.ny + y)*g.nz + z;
+        if constexpr (axis == 1) pos = (x*2*g.pml + d)*g.nz + z;
+        if constexpr (axis == 2) pos = (x*g.ny + y)*2*g.pml + d;
+        T* h1 = history + 2*g.slab_offsets[axis] + pos;
+        T* h2 = h1 + (g.slab_offsets[axis+1]-g.slab_offsets[axis]);
+        *h1 = profiles[base]*(*h1) + c*first;
+        *h2 = profiles[base]*(*h2) + c*second;
+        first += *h1;
+        second += *h2;
+    }
+    const int hi = electric ? cell : cell+offset;
+    const int lo = hi-offset;
+    dest[k1*volume+hi] += first;
+    dest[k1*volume+lo] -= first;
+    dest[k2*volume+hi] += second;
+    dest[k2*volume+lo] -= second;
+}
+
+template<typename T, bool electric>
+void transpose_step(const Layout& g, const Buffers& a, T* dest, T* adj, T* history) {
+    const int n = g.nx*g.ny*g.nz;
+    const int width = std::max({g.nx,g.ny,g.nz});
+    const T* profile = static_cast<const T*>(a.profiles);
+    for (int x=0; x<g.nx; ++x)
+        for (int y=0; y<g.ny; ++y)
+            for (int z=0; z<g.nz; ++z) {
+                const int i = (x*g.ny+y)*g.nz+z;
+                const T factor = electric ? static_cast<const T*>(a.drive)[i] : -T(g.courant);
+                T u[3];
+                for (int k=0; k<3; ++k) {
+                    u[k] = factor*adj[k*n+i];
+                    if constexpr (electric) adj[k*n+i] *= static_cast<const T*>(a.decay)[i];
+                }
+                transpose_axis<T,electric,0>(g,dest,u,history,profile,i,x,y,z,x,g.nx,g.ny*g.nz,n,width);
+                transpose_axis<T,electric,1>(g,dest,u,history,profile,i,x,y,z,y,g.ny,g.nz,n,width);
+                transpose_axis<T,electric,2>(g,dest,u,history,profile,i,x,y,z,z,g.nz,1,n,width);
+            }
+}
+
+template<typename T>
+void impulse_fields(const Layout& g, const Buffers& a, const int* cells, int count,
+                    int first, int receivers, T* output) {
+    const int steps = 1 + (g.samples-1)*g.stride, n = g.nx*g.ny*g.nz;
+    const int threads = std::min(receivers+1, omp_get_max_threads());
+    #pragma omp parallel for num_threads(threads) schedule(dynamic)
+    for (int r=-1; r<receivers; ++r) {
+        const auto size = 2*g.slab_offsets[3];
+        std::vector<T> work(6*n+2*size);
+        T *e = work.data(), *h = e+3*n, *eh = h+3*n, *hh = eh+size;
+        Buffers local = a;
+        local.electric=e; local.magnetic=h;
+        local.electric_history=eh; local.magnetic_history=hh;
+        if (r >= 0)
+            for (int j=0; j<g.path_length; ++j) {
+                int path = (r+first)*g.path_length+j;
+                for (int k=0; k<3; ++k)
+                    e[k*n+a.paths[path]] += static_cast<const T*>(a.weights)[path]*T(g.direction[k]);
+            }
+        for (int t=0; t<steps; ++t) {
+            if (r < 0) {
+                half_step<T,true>(g,local,0,t);
+                half_step<T,false>(g,local,0,t);
+                if (t % g.stride == 0)
+                    for (int ant=0; ant<g.antennas; ++ant) receive<T>(g,local,0,ant,t/g.stride);
+            } else if (t) {
+                transpose_step<T,true>(g,local,h,e,eh);
+                transpose_step<T,false>(g,local,e,h,hh);
+            }
+            T* out = output + ((std::size_t(r+1)*steps+t)*3)*count;
+            for (int k=0; k<3; ++k)
+                for (int j=0; j<count; ++j) out[k*count+j] = e[k*n+cells[j]];
+        }
+    }
+}
+
+extern "C" void rf_impulses(const Layout* g, const Buffers* a, int bytes, const int* cells,
+                            int count, int first, int receivers, void* output) {
+    if (bytes == 4) impulse_fields<float>(*g,*a,cells,count,first,receivers,static_cast<float*>(output));
+    else impulse_fields<double>(*g,*a,cells,count,first,receivers,static_cast<double*>(output));
+}
+#endif
+
+#ifndef __CUDACC__
+// A single reverse sweep contracts the full material Jacobian with the
+// waveform residual. Store E only at the requested cells, including E(-1)=0.
+template<typename T>
+void loss_gradient(const Layout& g, const Buffers& a, const int* cells, int count,
+                   const T* target, T* tape, T* gradient) {
+    const int steps = 1 + (g.samples-1)*g.stride, n = g.nx*g.ny*g.nz;
+    const auto stride = std::size_t(3)*count;
+    auto* e = static_cast<T*>(a.electric);
+    auto* h = static_cast<T*>(a.magnetic);
+    auto* eh = static_cast<T*>(a.electric_history);
+    auto* hh = static_cast<T*>(a.magnetic_history);
+    for (int t=0; t<steps; ++t) {
+        half_step<T,true>(g,a,0,t);
+        half_step<T,false>(g,a,0,t);
+        if (t % g.stride == 0)
+            for (int i=0; i<g.antennas; ++i) receive<T>(g,a,0,i,t/g.stride);
+        for (int k=0; k<3; ++k)
+            for (int j=0; j<count; ++j) tape[(t+1)*stride+k*count+j] = e[k*n+cells[j]];
+    }
+    std::fill_n(e,3*n,T(0));
+    std::fill_n(h,3*n,T(0));
+    std::fill_n(eh,2*g.slab_offsets[3],T(0));
+    std::fill_n(hh,2*g.slab_offsets[3],T(0));
+    for (int t=steps-1; t>=0; --t) {
+        transpose_step<T,false>(g,a,e,h,hh);
+        if (t % g.stride == 0)
+            for (int i=0; i<g.antennas; ++i) {
+                int sample = i*g.samples + t/g.stride;
+                T residual = static_cast<const T*>(a.output)[sample]-target[sample];
+                for (int j=0; j<g.path_length; ++j) {
+                    int path = i*g.path_length+j;
+                    T value = residual*static_cast<const T*>(a.weights)[path];
+                    for (int k=0; k<3; ++k) e[k*n+a.paths[path]] += value*T(g.direction[k]);
+                }
+            }
+        for (int k=0; k<3; ++k) {
+            const T* p = tape+t*stride+k*count;
+            for (int j=0; j<count; ++j) {
+                const T adj = e[k*n+cells[j]];
+                gradient[j] += adj*(p[j]-p[stride+j]);
+                gradient[j+count] -= adj*(p[j]+p[stride+j]);
+            }
+        }
+        transpose_step<T,true>(g,a,h,e,eh);
+    }
+}
+
+extern "C" void rf_gradient(const Layout* g, const Buffers* a, int bytes, const int* cells,
+                            int count, const void* target, void* tape, void* gradient) {
+    if (bytes == 4) loss_gradient<float>(*g,*a,cells,count,static_cast<const float*>(target),
+                                        static_cast<float*>(tape),static_cast<float*>(gradient));
+    else loss_gradient<double>(*g,*a,cells,count,static_cast<const double*>(target),
+                               static_cast<double*>(tape),static_cast<double*>(gradient));
+}
+#endif

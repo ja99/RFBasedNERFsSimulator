@@ -268,7 +268,7 @@ def record_batch(config, permittivity, conductivity, *, device="cuda", dtype="fl
     return traces
 
 
-def _record_beams(plan, config, source, decay, drive):
+def _solver_buffers(plan, config, source, decay, drive):
     shape = tuple(config.grid_shape)
     scenes = decay.shape[0]
     beams, antennas = source.shape[1:]
@@ -295,6 +295,12 @@ def _record_beams(plan, config, source, decay, drive):
                      plan.courant, (ctypes.c_double * 3)(*plan.direction))
     arrays = (fields[0], fields[1], histories[0], histories[1], decay, drive, profiles,
               source, weights, emitters, paths, output)
+    return layout, arrays
+
+
+def _record_beams(plan, config, source, decay, drive):
+    layout, arrays = _solver_buffers(plan, config, source, decay, drive)
+    device, output = decay.device, arrays[-1]
     buffers = _Buffers(*(a.data_ptr() for a in arrays))
     cuda_capability, stream = None, None
     if device.type == "cuda":
@@ -310,3 +316,109 @@ def _record_beams(plan, config, source, decay, drive):
     if not np.isfinite(traces).all():
         raise FloatingPointError("BatchFDTD produced non-finite receiver samples")
     return traces
+
+
+@torch.no_grad()
+def voltage_jacobian(config, permittivity, conductivity, points, *, angle=(0., 0.),
+                     sigma_per_epsilon=0., dtype='float32', receiver_batch=8):
+    """Return voltages [receiver,time] and derivatives [receiver,time,point] for one CPU shot.
+
+    Column j differentiates relative permittivity at points[j] with a simultaneous
+    conductivity change of sigma_per_epsilon S/m per unit relative permittivity.
+    The time-invariant Yee recurrence needs one adjoint impulse per receiver.
+    Reduce receiver_batch to limit field storage. Source and PML cells are excluded.
+    """
+    from scipy.fft import rfft, irfft, next_fast_len
+    if not isinstance(receiver_batch, int) or receiver_batch < 1 or not np.isfinite(sigma_per_epsilon):
+        raise ValueError('Expected a positive receiver batch and finite conductivity slope')
+    g, arrays, cells, scale, q, steps = _adjoint_setup(config, permittivity, conductivity, points, angle, dtype)
+    a = _Buffers(*(v.data_ptr() for v in arrays))
+    fn = _kernel(None).rf_impulses
+    fn.argtypes = [ctypes.POINTER(_Layout), ctypes.POINTER(_Buffers), ctypes.c_int,
+                   ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    fn.restype = None
+    fft_size = next_fast_len(2*steps-1)
+    result = np.empty((g.antennas, g.samples, len(cells)), dtype=dtype)
+    for start in range(0, g.antennas, receiver_batch):
+        n = min(receiver_batch, g.antennas-start)
+        fields = np.empty((1+n, steps, 3, len(cells)), dtype=dtype)
+        fn(ctypes.byref(g), ctypes.byref(a), fields.itemsize, cells.ctypes.data,
+           len(cells), start, n, fields.ctypes.data)
+        # Differentiate (eps+q*sig) E_new = (eps-q*sig) E_old + courant*curl(H).
+        if start == 0:
+            old = np.zeros_like(fields[0])
+            old[1:] = fields[0, :-1]
+            ds = q*sigma_per_epsilon
+            impulse = ((1-ds)*old - (1+ds)*fields[0])*scale
+            spectrum = rfft(impulse, fft_size, axis=0)
+            del old, impulse
+        for j in range(n):
+            response = rfft(fields[j+1], fft_size, axis=0)
+            response *= spectrum
+            wave = irfft(response.sum(axis=1), fft_size, axis=0)
+            result[start+j] = wave[:steps:g.stride]
+            del response, wave
+        del fields
+    if not np.isfinite(result).all():
+        raise FloatingPointError('Non-finite material derivative')
+    return arrays[-1][0, 0].numpy().copy(), result
+
+
+def _adjoint_setup(config, permittivity, conductivity, points, angle, dtype):
+    shape = tuple(config.grid_shape)
+    xyz = np.asarray(points)
+    if (xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz) or xyz.dtype.kind not in 'iu'
+            or np.any(xyz < config.pml_thickness)
+            or np.any(xyz >= np.asarray(shape)-config.pml_thickness)):
+        raise ValueError('Expected integer [point,3] coordinates outside the PML')
+    if dtype not in ('float32', 'float64') or 3*np.prod(shape) >= 2**31:
+        raise ValueError('Expected float32 or float64 and a grid with 32-bit component indices')
+    plan = _plan(config, (angle,))
+    cells = np.ravel_multi_index(xyz.T, shape).astype('i4')
+    if np.isin(cells, np.ravel_multi_index(np.array(plan.metadata['transmit_positions_cells']).T, shape)).any():
+        raise ValueError('Cannot differentiate a source cell')
+    eps, sig = (np.asarray(a, dtype=dtype) for a in (permittivity, conductivity))
+    if (eps.shape != shape or sig.shape != shape or not np.isfinite(eps).all()
+            or not np.isfinite(sig).all() or (eps <= 0).any() or (sig < 0).any()):
+        raise ValueError('Expected finite 3D material volumes with positive epsilon and nonnegative sigma')
+    pml = config.pml_thickness
+    if pml:
+        contrast = (eps != 1) | (sig != 0)
+        contrast[pml:-pml, pml:-pml, pml:-pml] = False
+        if contrast.any():
+            raise ValueError('PML must contain vacuum')
+    inverse = 1 / torch.from_numpy(eps[None])
+    loss = .5 * plan.courant * inverse * torch.from_numpy(sig[None]) * config.spacing * eta0
+    decay = ((1-loss)/(1+loss)).contiguous()
+    drive = (plan.courant*inverse/(1+loss)).contiguous()
+    g, arrays = _solver_buffers(plan, config, plan.source, decay, drive)
+    q = .5*plan.courant*config.spacing*eta0
+    scale = 1/(eps.ravel()[cells] + q*sig.ravel()[cells])
+    return g, arrays, cells, scale, q, len(plan.source)
+
+
+@torch.no_grad()
+def voltage_loss_gradient(config, permittivity, conductivity, points, target, *, angle=(0., 0.), dtype='float32'):
+    """One CPU shot and derivatives of half the summed squared voltage residual.
+
+    Target is raw volts [receiver,time]. Returns predicted volts, dL/d(epsilon_r)
+    and dL/d(sigma in S/m) in the order of the requested [N,3] grid locations.
+    Stores three field components per requested voxel per simulation step.
+    """
+    g, arrays, cells, scale, q, steps = _adjoint_setup(config, permittivity, conductivity, points, angle, dtype)
+    a = _Buffers(*(v.data_ptr() for v in arrays))
+    target = np.ascontiguousarray(target, dtype=dtype)
+    if target.shape != (g.antennas, g.samples) or not np.isfinite(target).all():
+        raise ValueError('Expected finite raw receiver voltages [receiver,time]')
+    fn = _kernel(None).rf_gradient
+    fn.argtypes = [ctypes.POINTER(_Layout), ctypes.POINTER(_Buffers), ctypes.c_int,
+                   ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    fn.restype = None
+    tape = np.zeros((steps+1, 3, len(cells)), dtype=dtype)
+    grad = np.zeros((2, len(cells)), dtype=dtype)
+    fn(ctypes.byref(g), ctypes.byref(a), target.itemsize, cells.ctypes.data, len(cells), target.ctypes.data,
+       tape.ctypes.data, grad.ctypes.data)
+    voltage = arrays[-1][0, 0].numpy().copy()
+    if not np.isfinite(grad).all() or not np.isfinite(voltage).all():
+        raise FloatingPointError('Non-finite forward or adjoint field')
+    return voltage, grad[0]*scale, grad[1]*scale*q

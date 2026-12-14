@@ -21,6 +21,14 @@ Choose `--material thesis` for the highly conductive, finer-cell acquisition or 
 
 `BatchFDTD.record_batch` accepts optional real `transmit_weights[beam, antenna]`. Each weight scales one transmitter's pulse after applying its steering delay. A negative sign reverses polarity and zero silences that transmitter. Every receiver stays active. Pass the same weights and angles to `batch_metadata` and to the vacuum calibration. The solver leaves the source scaling as supplied. Patterns of ±1 preserve the sum of squared source samples at fixed delays. This quantity does not determine radiated power.
 
+## Differentiate one fixed-array waveform
+
+`BatchFDTD.voltage_jacobian` computes the material sensitivity of all receiver samples to a list of grid points in one static CPU simulation. Give it 3D arrays of relative permittivity and conductivity and an integer array of XYZ points outside the sources and PML. Each column gives the derivative along a unit permittivity change and an optional simultaneous conductivity change in S/m. This uses a forward field and a receiver impulse per channel with the transposed Yee and PML updates. The receiver batch size controls peak memory.
+
+For nonlinear optimization use `BatchFDTD.voltage_loss_gradient` with the same material and point inputs plus a target of shape `[receiver, time]` in **raw** volts. The return values are the raw prediction and the two material derivatives of half the summed squared waveform error. This takes one forward and one reverse pass independent of receiver count. It stores three electric components at each requested voxel for each time step. A target that was calibrated in air needs the simulated free-space waveform added back before this call.
+
+Both interfaces accept a single steering angle and float32 or float64. Run `python -m unittest discover -s tests -p test_voltage_adjoint.py` for central-difference checks against the forward solver.
+
 ## Simulate larger grids
 
 The batched FDTD solver stores the absorbing boundary's history only on the six faces where it is used. With a cubic grid of side `N` and PML thickness `p`, this takes `24 p N²` scalar values per simultaneous shot. The previous implementation allocated `12 N³` history values. Both allocate another `6 N³` values for the electric and magnetic fields. FP32 uses four bytes per value. Material coefficients are shared across a scene's beams.
