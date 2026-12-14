@@ -17,6 +17,10 @@ python ../RFBasedNERFsModels/SaveAsHDF5.py "$RF_RUN/test" --normalization-from "
 
 Choose `--material thesis` for the highly conductive, finer-cell acquisition or `--objects 2` for separated inclusions. Generate and normalize a separate training archive for each acquisition geometry. The generator saves scene truth separately from measurement metadata and restores completed scenes when the generation manifest matches. Standard raw waveforms remain usable with `Acquisition.py` and the models' converter.
 
+## Code the transmitters on one fixed array
+
+`BatchFDTD.record_batch` accepts optional real `transmit_weights[beam, antenna]`. Each weight scales one transmitter's pulse after applying its steering delay. A negative sign reverses polarity and zero silences that transmitter. Every receiver stays active. Pass the same weights and angles to `batch_metadata` and to the vacuum calibration. The solver leaves the source scaling as supplied. Patterns of ±1 preserve the sum of squared source samples at fixed delays. This quantity does not determine radiated power.
+
 ## Simulate larger grids
 
 The batched FDTD solver stores the absorbing boundary's history only on the six faces where it is used. With a cubic grid of side `N` and PML thickness `p`, this takes `24 p N²` scalar values per simultaneous shot. The previous implementation allocated `12 N³` history values. Both allocate another `6 N³` values for the electric and magnetic fields. FP32 uses four bytes per value. Material coefficients are shared across a scene's beams.

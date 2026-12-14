@@ -135,6 +135,32 @@ class BatchFDTDTests(unittest.TestCase):
             with self.subTest(max_parallel_beams=limit), self.assertRaises(ValueError):
                 record_batch(self.config, self.eps, self.sig, device="cpu", max_parallel_beams=limit)
 
+    def test_signed_transmission_superposition_and_metadata(self):
+        half = np.repeat([1., 0.], 8)
+        codes = np.stack([np.ones(16), 2*half-1, half, 1-half])
+        angles = ((0., 0.),) * len(codes)
+        args = dict(angles=angles, transmit_weights=codes)
+        meta = batch_metadata(self.config, **args)
+        self.assertEqual(meta['transmit_weights'], codes.tolist())
+        self.assertNotIn('transmit_weights', batch_metadata(self.config, angles))
+        for device in (("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)):
+            def shoot(**kw):
+                return record_batch(self.config, self.eps, self.sig, device=device, dtype="float64", **kw)
+
+            y = shoot(**args)
+            np.testing.assert_array_equal(y, shoot(**args, max_parallel_beams=1))
+            np.testing.assert_array_equal(y[:, :, 0], shoot(angles=angles)[:, :, 0])
+            # The signed beam must flip only one half of the source array.
+            np.testing.assert_allclose(y[:, :, 0], y[:, :, 2] + y[:, :, 3], atol=1e-10)
+            np.testing.assert_allclose(y[:, :, 1], y[:, :, 2] - y[:, :, 3], atol=1e-10)
+            self.assertFalse(np.allclose(y[:, :, 0], y[:, :, 1]))
+
+    def test_reject_invalid_transmission_weights(self):
+        for weights in (np.ones(16), np.ones((16, 5)), np.full((5, 16), np.nan),
+                        np.ones((5, 16), dtype=complex)):
+            with self.subTest(shape=weights.shape), self.assertRaisesRegex(ValueError, "transmit_weights"):
+                batch_metadata(self.config, transmit_weights=weights)
+
 
 def compare():
     parser = argparse.ArgumentParser(description=__doc__)

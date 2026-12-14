@@ -178,27 +178,38 @@ def _make_plan(config, angles):
     return plan
 
 
-def _plan(config, angles):
+def _plan(config, angles, transmit_weights=None):
     angles = tuple(tuple(angle) for angle in angles)
     if not angles:
         raise ValueError("At least one steering angle is required")
-    return _make_plan(replace(config, grid_shape=tuple(config.grid_shape)), angles)
+    plan = _make_plan(replace(config, grid_shape=tuple(config.grid_shape)), angles)
+    if transmit_weights is None:
+        return plan
+    weights = np.asarray(transmit_weights)
+    if (weights.shape != plan.source.shape[1:] or weights.dtype.kind not in "iuf"
+            or not np.isfinite(weights).all()):
+        raise ValueError("Expected finite real transmit_weights with shape [beam, antenna]")
+    # Leave the cached steering plan untouched. Receiver integration weights are independent.
+    metadata = dict(plan.metadata, transmit_weights=weights.astype(float).tolist())
+    return replace(plan, source=plan.source * weights, metadata=metadata)
 
 
-def batch_metadata(config, angles=BEAMS):
+def batch_metadata(config, angles=BEAMS, *, transmit_weights=None):
     """Acquisition geometry/time metadata shared with Acquisition.record_shots."""
-    return deepcopy(_plan(config, angles).metadata)
+    return deepcopy(_plan(config, angles, transmit_weights).metadata)
 
 
 @torch.no_grad()
 def record_batch(config, permittivity, conductivity, *, device="cuda", dtype="float32", angles=BEAMS,
-                 max_parallel_beams=None):
+                 max_parallel_beams=None, transmit_weights=None):
     """Return SI receiver voltages [scene, antenna, beam, time] for full material arrays.
 
     Inputs have shape [scene, X, Y, Z] including vacuum PML cells. Permittivity
     is relative and conductivity is in S/m. All scenes share the acquisition
     configuration. max_parallel_beams limits the number of independent field
     and PML states resident per scene. All beams use the same acquisition clock.
+    Optional real transmit_weights[beam, antenna] multiply the source pulses
+    after steering. Negative weights invert polarity. There is no normalization.
     """
     if dtype in (torch.float32, "float32", np.float32, np.dtype("float32")):
         dtype = torch.float32
@@ -236,7 +247,7 @@ def record_batch(config, permittivity, conductivity, *, device="cuda", dtype="fl
         if bool(bad):
             raise ValueError("PML cells must contain vacuum (relative permittivity 1, conductivity 0)")
         del contrast
-    plan = _plan(config, angles)
+    plan = _plan(config, angles, transmit_weights)
     inverse = 1 / eps
     loss = 0.5 * plan.courant * inverse * sig * config.spacing * eta0
     decay = ((1 - loss) / (1 + loss)).contiguous()
