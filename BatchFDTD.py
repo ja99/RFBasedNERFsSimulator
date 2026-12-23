@@ -89,6 +89,10 @@ def _kernel(cuda_capability):
     dll = ctypes.CDLL(str(library))
     dll.rf_simulate.argtypes = [ctypes.POINTER(_Layout), ctypes.POINTER(_Buffers), ctypes.c_int, ctypes.c_void_p]
     dll.rf_simulate.restype = ctypes.c_int
+    dll.rf_gradient.argtypes = [ctypes.POINTER(_Layout), ctypes.POINTER(_Buffers), ctypes.c_int,
+                                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.c_void_p, ctypes.c_void_p]
+    dll.rf_gradient.restype = ctypes.c_int
     return dll
 
 
@@ -364,9 +368,20 @@ def voltage_jacobian(config, permittivity, conductivity, points, *, angle=(0., 0
     return arrays[-1][0, 0].numpy().copy(), result
 
 
-def _adjoint_setup(config, permittivity, conductivity, points, angle, dtype):
+def _to_numpy(array, dtype=None):
+    if isinstance(array, torch.Tensor):
+        array = array.detach().cpu().numpy()
+    return np.asarray(array, dtype=dtype) if dtype is not None else np.asarray(array)
+
+
+def _adjoint_setup(config, permittivity, conductivity, points, angle, dtype, device='cpu'):
+    device = torch.device(device)
+    if device.type not in ("cpu", "cuda"):
+        raise ValueError("BatchFDTD supports CPU and CUDA devices")
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("BatchFDTD needs a CUDA-enabled PyTorch build and GPU for device='cuda'")
     shape = tuple(config.grid_shape)
-    xyz = np.asarray(points)
+    xyz = _to_numpy(points)
     if (xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz) or xyz.dtype.kind not in 'iu'
             or np.any(xyz < config.pml_thickness)
             or np.any(xyz >= np.asarray(shape)-config.pml_thickness)):
@@ -377,7 +392,7 @@ def _adjoint_setup(config, permittivity, conductivity, points, angle, dtype):
     cells = np.ravel_multi_index(xyz.T, shape).astype('i4')
     if np.isin(cells, np.ravel_multi_index(np.array(plan.metadata['transmit_positions_cells']).T, shape)).any():
         raise ValueError('Cannot differentiate a source cell')
-    eps, sig = (np.asarray(a, dtype=dtype) for a in (permittivity, conductivity))
+    eps, sig = (_to_numpy(a, dtype=dtype) for a in (permittivity, conductivity))
     if (eps.shape != shape or sig.shape != shape or not np.isfinite(eps).all()
             or not np.isfinite(sig).all() or (eps <= 0).any() or (sig < 0).any()):
         raise ValueError('Expected finite 3D material volumes with positive epsilon and nonnegative sigma')
@@ -387,38 +402,66 @@ def _adjoint_setup(config, permittivity, conductivity, points, angle, dtype):
         contrast[pml:-pml, pml:-pml, pml:-pml] = False
         if contrast.any():
             raise ValueError('PML must contain vacuum')
-    inverse = 1 / torch.from_numpy(eps[None])
-    loss = .5 * plan.courant * inverse * torch.from_numpy(sig[None]) * config.spacing * eta0
-    decay = ((1-loss)/(1+loss)).contiguous()
-    drive = (plan.courant*inverse/(1+loss)).contiguous()
-    g, arrays = _solver_buffers(plan, config, plan.source, decay, drive)
+    torch_dtype = torch.float32 if dtype == 'float32' else torch.float64
+    with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+        eps_t = torch.as_tensor(eps[None], dtype=torch_dtype, device=device)
+        sig_t = torch.as_tensor(sig[None], dtype=torch_dtype, device=device)
+        inverse = 1 / eps_t
+        loss = .5 * plan.courant * inverse * sig_t * config.spacing * eta0
+        decay = ((1-loss)/(1+loss)).contiguous()
+        drive = (plan.courant*inverse/(1+loss)).contiguous()
+        g, arrays = _solver_buffers(plan, config, plan.source, decay, drive)
     q = .5*plan.courant*config.spacing*eta0
     scale = 1/(eps.ravel()[cells] + q*sig.ravel()[cells])
     return g, arrays, cells, scale, q, len(plan.source)
 
 
 @torch.no_grad()
-def voltage_loss_gradient(config, permittivity, conductivity, points, target, *, angle=(0., 0.), dtype='float32'):
-    """One CPU shot and derivatives of half the summed squared voltage residual.
+def voltage_loss_gradient(config, permittivity, conductivity, points, target, *, angle=(0., 0.),
+                          dtype='float32', device='cpu'):
+    """One shot and derivatives of half the summed squared voltage residual.
 
     Target is raw volts [receiver,time]. Returns predicted volts, dL/d(epsilon_r)
     and dL/d(sigma in S/m) in the order of the requested [N,3] grid locations.
     Stores three field components per requested voxel per simulation step.
+    Supports device='cpu' (default) and device='cuda'.
     """
-    g, arrays, cells, scale, q, steps = _adjoint_setup(config, permittivity, conductivity, points, angle, dtype)
-    a = _Buffers(*(v.data_ptr() for v in arrays))
-    target = np.ascontiguousarray(target, dtype=dtype)
+    g, arrays, cells, scale, q, steps = _adjoint_setup(config, permittivity, conductivity, points,
+                                                       angle, dtype, device=device)
+    dev = arrays[-1].device
+    target = np.ascontiguousarray(_to_numpy(target, dtype=dtype), dtype=dtype)
     if target.shape != (g.antennas, g.samples) or not np.isfinite(target).all():
         raise ValueError('Expected finite raw receiver voltages [receiver,time]')
-    fn = _kernel(None).rf_gradient
-    fn.argtypes = [ctypes.POINTER(_Layout), ctypes.POINTER(_Buffers), ctypes.c_int,
-                   ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    fn.restype = None
-    tape = np.zeros((steps+1, 3, len(cells)), dtype=dtype)
-    grad = np.zeros((2, len(cells)), dtype=dtype)
-    fn(ctypes.byref(g), ctypes.byref(a), target.itemsize, cells.ctypes.data, len(cells), target.ctypes.data,
-       tape.ctypes.data, grad.ctypes.data)
-    voltage = arrays[-1][0, 0].numpy().copy()
+    a = _Buffers(*(v.data_ptr() for v in arrays))
+    cuda_capability, stream = None, None
+    if dev.type == "cuda":
+        major, minor = torch.cuda.get_device_capability(dev)
+        cuda_capability = major * 10 + minor
+        stream = torch.cuda.current_stream(dev).cuda_stream
+    fn = _kernel(cuda_capability).rf_gradient
+    with torch.cuda.device(dev) if cuda_capability else nullcontext():
+        if dev.type == "cuda":
+            torch_dtype = arrays[-1].dtype
+            cells_buf = torch.as_tensor(cells, dtype=torch.int32, device=dev).contiguous()
+            target_buf = torch.as_tensor(target, dtype=torch_dtype, device=dev).contiguous()
+            tape_buf = torch.empty((steps + 1, 3, len(cells)), dtype=torch_dtype, device=dev)
+            tape_buf[0].zero_()
+            grad_buf = torch.zeros((2, len(cells)), dtype=torch_dtype, device=dev)
+            status = fn(ctypes.byref(g), ctypes.byref(a), arrays[-1].element_size(),
+                        cells_buf.data_ptr(), len(cells), target_buf.data_ptr(),
+                        tape_buf.data_ptr(), grad_buf.data_ptr(), stream)
+            if status:
+                raise RuntimeError(f"BatchFDTD CUDA gradient kernel failed with error code {status}")
+            voltage = arrays[-1][0, 0].cpu().numpy().copy()
+            grad = grad_buf.cpu().numpy()
+        else:
+            tape = np.zeros((steps + 1, 3, len(cells)), dtype=dtype)
+            grad = np.zeros((2, len(cells)), dtype=dtype)
+            status = fn(ctypes.byref(g), ctypes.byref(a), target.itemsize, cells.ctypes.data,
+                        len(cells), target.ctypes.data, tape.ctypes.data, grad.ctypes.data, None)
+            if status:
+                raise RuntimeError(f"BatchFDTD CPU gradient kernel failed with error code {status}")
+            voltage = arrays[-1][0, 0].numpy().copy()
     if not np.isfinite(grad).all() or not np.isfinite(voltage).all():
         raise FloatingPointError('Non-finite forward or adjoint field')
     return voltage, grad[0]*scale, grad[1]*scale*q
